@@ -1,0 +1,244 @@
+diff --git a/django/middleware/query_budget.py b/django/middleware/query_budget.py
+new file mode 100644
+index 0000000..f1eef87
+--- /dev/null
++++ b/django/middleware/query_budget.py
+@@ -0,0 +1,107 @@
++"""Per-request database query budget with N+1 detection."""
++
++import logging
++import os
++import re
++import sys
++from collections import Counter
++from contextlib import ExitStack
++
++import django
++from django.conf import settings
++from django.core.exceptions import ImproperlyConfigured, MiddlewareNotUsed
++from django.db import connections
++
++logger = logging.getLogger("django.db.query_budget")
++
++_DJANGO_DIR = os.path.dirname(django.__file__) + os.sep
++_STRING = re.compile(r"'(?:[^']|'')*'")
++_NUMBER = re.compile(r"\b\d+(?:\.\d+)?\b")
++_IN_LIST = re.compile(r"\bIN \((?:\s*(?:%s|\?)\s*,?)+\)", re.IGNORECASE)
++_TRANSACTION = ("SAVEPOINT", "RELEASE SAVEPOINT", "ROLLBACK TO SAVEPOINT")
++
++
++class QueryBudgetExceeded(Exception):
++    pass
++
++
++def fingerprint(sql):
++    """Normalize SQL so queries differing only in values compare equal."""
++    sql = _STRING.sub("?", str(sql))
++    sql = _NUMBER.sub("?", sql)
++    return _IN_LIST.sub("IN (...)", sql)
++
++
++def _caller():
++    """Return "file:line" of the closest frame outside Django."""
++    frame = sys._getframe(1)
++    while frame:
++        filename = frame.f_code.co_filename
++        if not filename.startswith((_DJANGO_DIR, "<")):
++            return f"{filename}:{frame.f_lineno}"
++        frame = frame.f_back
++    return "unknown"
++
++
++class _Recorder:
++    def __init__(self, max_repeats):
++        self.max_repeats = max_repeats
++        self.total = 0
++        self.counts = Counter()
++        self.locations = {}
++
++    def __call__(self, execute, sql, params, many, context):
++        if not str(sql).startswith(_TRANSACTION):
++            self.total += 1
++            key = fingerprint(sql)
++            self.counts[key] += 1
++            # Walk the stack only once, when a query first looks repeated.
++            if self.counts[key] == self.max_repeats + 1:
++                self.locations[key] = _caller()
++        return execute(sql, params, many, context)
++
++
++class QueryBudgetMiddleware:
++    """
++    Configure with:
++        QUERY_BUDGET = {"MAX_QUERIES": 50, "MAX_REPEATS": 5, "ACTION": "log"}
++
++    ACTION "raise" is for development and tests: it raises after the view has
++    run, so writes made by the view are not undone.
++    Queries run while a streaming response is consumed are not counted.
++    """
++
++    def __init__(self, get_response):
++        config = getattr(settings, "QUERY_BUDGET", None)
++        if not config:
++            raise MiddlewareNotUsed
++        self.get_response = get_response
++        self.max_queries = config.get("MAX_QUERIES", 50)
++        self.max_repeats = config.get("MAX_REPEATS", 5)
++        self.action = config.get("ACTION", "log")
++        if self.action not in ("log", "raise"):
++            raise ImproperlyConfigured("QUERY_BUDGET['ACTION'] must be log or raise.")
++        for value in (self.max_queries, self.max_repeats):
++            if not isinstance(value, int) or value < 1:
++                raise ImproperlyConfigured("QUERY_BUDGET limits must be integers >= 1.")
++
++    def __call__(self, request):
++        recorder = _Recorder(self.max_repeats)
++        with ExitStack() as stack:
++            for alias in connections:
++                stack.enter_context(connections[alias].execute_wrapper(recorder))
++            response = self.get_response(request)
++
++        problems = []
++        if recorder.total > self.max_queries:
++            problems.append(f"{recorder.total} queries (budget {self.max_queries})")
++        for key, location in recorder.locations.items():
++            problems.append(
++                f"possible N+1: {recorder.counts[key]}x at {location}: {key[:200]}"
++            )
++        if problems:
++            message = f"{request.method} {request.path!r}: " + "; ".join(problems)
++            if self.action == "raise":
++                raise QueryBudgetExceeded(message)
++            logger.warning(message)
++        return response
+diff --git a/tests/query_budget/__init__.py b/tests/query_budget/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/query_budget/models.py b/tests/query_budget/models.py
+new file mode 100644
+index 0000000..d1ad729
+--- /dev/null
++++ b/tests/query_budget/models.py
+@@ -0,0 +1,9 @@
++from django.db import models
++
++
++class Author(models.Model):
++    name = models.CharField(max_length=50)
++
++
++class Book(models.Model):
++    author = models.ForeignKey(Author, models.CASCADE)
+diff --git a/tests/query_budget/tests.py b/tests/query_budget/tests.py
+new file mode 100644
+index 0000000..6e6ca0d
+--- /dev/null
++++ b/tests/query_budget/tests.py
+@@ -0,0 +1,107 @@
++from django.core.exceptions import ImproperlyConfigured, MiddlewareNotUsed
++from django.db import transaction
++from django.http import HttpResponse
++from django.middleware.query_budget import (
++    QueryBudgetExceeded,
++    QueryBudgetMiddleware,
++    fingerprint,
++)
++from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
++
++from .models import Author, Book
++
++CONFIG = {"MAX_QUERIES": 10, "MAX_REPEATS": 3, "ACTION": "raise"}
++
++
++def n_plus_one():
++    [book.author.name for book in Book.objects.all()]
++
++
++def select_related():
++    [book.author.name for book in Book.objects.select_related("author")]
++
++
++def prefetch():
++    [list(a.book_set.all()) for a in Author.objects.prefetch_related("book_set")]
++
++
++def at_repeat_limit():
++    for pk in range(3):
++        Author.objects.filter(pk=pk).exists()
++
++
++def over_budget():
++    for i in range(1, 12):
++        list(Author.objects.all()[:i])
++
++
++def savepoints():
++    for _ in range(8):
++        with transaction.atomic():
++            pass
++
++
++def run(work):
++    def view(request):
++        work()
++        return HttpResponse("ok")
++
++    return QueryBudgetMiddleware(view)(RequestFactory().get("/"))
++
++
++@override_settings(QUERY_BUDGET=CONFIG)
++class EvalTests(TestCase):
++    """Labelled scenarios: (function, should_be_flagged)."""
++
++    cases = [
++        (n_plus_one, True),
++        (over_budget, True),
++        (select_related, False),
++        (prefetch, False),
++        (at_repeat_limit, False),
++        (savepoints, False),
++    ]
++
++    @classmethod
++    def setUpTestData(cls):
++        for i in range(5):
++            author = Author.objects.create(name=f"a{i}")
++            Book.objects.create(author=author)
++
++    def test_scenarios(self):
++        for work, flagged in self.cases:
++            with self.subTest(work.__name__):
++                if flagged:
++                    with self.assertRaises(QueryBudgetExceeded):
++                        run(work)
++                else:
++                    self.assertEqual(run(work).status_code, 200)
++
++    def test_message_has_location(self):
++        with self.assertRaisesRegex(QueryBudgetExceeded, r"N\+1: 5x at .*tests\.py:"):
++            run(n_plus_one)
++
++    @override_settings(QUERY_BUDGET={**CONFIG, "ACTION": "log"})
++    def test_log_action(self):
++        with self.assertLogs("django.db.query_budget", "WARNING"):
++            self.assertEqual(run(n_plus_one).status_code, 200)
++
++
++class ConfigTests(SimpleTestCase):
++    @override_settings(QUERY_BUDGET=None)
++    def test_disabled(self):
++        with self.assertRaises(MiddlewareNotUsed):
++            QueryBudgetMiddleware(lambda r: None)
++
++    def test_invalid(self):
++        for bad in ({"ACTION": "x"}, {"MAX_QUERIES": 0}, {"MAX_REPEATS": "5"}):
++            with self.subTest(bad), override_settings(QUERY_BUDGET=bad):
++                with self.assertRaises(ImproperlyConfigured):
++                    QueryBudgetMiddleware(lambda r: None)
++
++    def test_fingerprint_hides_values(self):
++        self.assertEqual(
++            fingerprint("SELECT * FROM t WHERE a = 'bob''s' AND b = 42"),
++            "SELECT * FROM t WHERE a = ? AND b = ?",
++        )
++        self.assertEqual(fingerprint("x IN (%s, %s)"), fingerprint("x IN (%s, %s, %s)"))
